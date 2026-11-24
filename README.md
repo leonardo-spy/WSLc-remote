@@ -73,8 +73,24 @@ wslc inspect my-container
 `wslc volume remove` / `wslc volume prune` also tear down the matching NFS share. All other
 `volume` subcommands pass straight through.
 
-wslc-remote adds exactly two commands of its own, both `_`-prefixed so they can never collide
-with a current or future `wslc` subcommand: `wslc _check` and `wslc _help`.
+wslc-remote adds a few commands of its own, all `_`-prefixed so they can never collide with a
+current or future `wslc` subcommand: `wslc _check` and `wslc _help`, plus three for tools that
+mount the NFS export themselves (for example a container engine that drives its own `wslc`
+session):
+
+```bash
+wslc _serve ~/proj --json   # start (or reuse) a server; prints where it is:
+# {"dir":"/home/me/proj","address":"127.0.0.1","port":12049,"export":"/home/me/proj","readOnly":false,"pid":1234}
+wslc _serve ~/data --ro     # read-only export, a separate server
+wslc _served [--json]       # list served directories
+wslc _unserve ~/proj        # stop serving
+```
+
+Mount the export in a `wslc` session with `mount -i -t nfs -o
+vers=3,addr=127.0.0.1,port=PORT,mountport=PORT,mountvers=3,mountproto=tcp,proto=tcp,nolock,soft
+:EXPORT TARGET`. A server is shared by `_serve` and `run -v` of the same directory, and it keeps
+running until neither needs it: `_unserve` leaves it up while a `wslc` volume still uses it, and
+`wslc volume remove` leaves it up while it's still `_serve`d.
 
 ## How it works
 
