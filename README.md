@@ -30,29 +30,16 @@ bash install.sh
   Run `wslc _check` to test the actual connection instead of relying on the configured
   mode name. After changing `%USERPROFILE%\.wslconfig`, run `wsl --shutdown`.
 - bash 4+
-- **`flock`** from `util-linux` — normally installed by default on supported WSL
-  distros; used to coordinate concurrent share creation, recovery, teardown, and pruning.
-- **`unfsd`** — the [UNFS3](https://github.com/unfs3/unfs3) userspace NFSv3 server. The
-  installer gets it from the distro package where available, or builds the official release
-  automatically on Debian/Ubuntu:
+- **`wslc-remote-unfsd`**: the [UNFS3](https://github.com/unfs3/unfs3) userspace NFSv3 server,
+  built from its official release with wslc-remote's patches. This is the only extra
+  dependency. The installer builds it (about a minute) into the install directory and
+  installs the build dependencies with apt-get, dnf, zypper or pacman.
 
-  | Distro | |
-  |---|---|
-  | Debian / Ubuntu | package when available; automatic source-build fallback |
-  | openSUSE | `sudo zypper install unfs3` |
-  | Arch | AUR only: `yay -S unfs3` |
-  | Fedora / others | no package — build from source (below) |
-
-  Building from source takes about a minute:
-
-  ```sh
-  git clone https://github.com/unfs3/unfs3
-  cd unfs3
-  ./bootstrap && ./configure && make && sudo make install
-  ```
-
-  Already have a binary? `export WSLC_REMOTE_UNFSD=/path/to/unfsd`.
-
+  Distro packages of unfs3 and plain source builds aren't used. When a Linux 6.12+ NFS
+  client opens an existing file with `O_CREAT` (`>>`, lock files, SQLite) and hasn't looked
+  the name up yet, it sends an `UNCHECKED` CREATE. Stock UNFS3 answers that by truncating
+  the file. The installer patches UNFS3 to truncate only when the client asks for size 0,
+  as RFC 1813 says. `wslc _check` tests for this.
 ## Usage
 
 Anything you'd run with `wslc`:
@@ -70,30 +57,29 @@ wslc run --mount type=bind,source=$(pwd),target=/work --rm alpine sh
 # everything else is forwarded straight to the real wslc
 wslc images
 wslc inspect my-container
-
-# stopped containers keep using their existing NFS-backed shares
-wslc stop my-container
-wslc start my-container        # restores the share first, then starts it
 ```
-
-`wslc start` restores any tracked NFS shares used by the existing container before delegating
-to the real WSLC start command. This allows a stopped container to recover after the WSL distro
-or container runtime VM has stopped without recreating the container. Recovery validates the
-saved `unfsd` process identity and export configuration before reusing a live NFS endpoint; an
-occupied endpoint whose identity cannot be verified is rejected rather than mounted. Tracked
-shares created by older versions are migrated in place when their running `unfsd` instance can
-be independently verified. Recovery also performs a bounded, force-synchronized probe of an
-existing NFS mount before reuse and verifies that its root fileid still matches the current source
-directory inode. An unhealthy mount is remounted only when no running container is using that
-volume. Existing-container start and run/create bind setup remain synchronized with mount repair
-until the runtime has consumed or committed the validated backing volumes; attached sessions do
-not retain that lifecycle lock afterward.
 
 `wslc volume remove` / `wslc volume prune` also tear down the matching NFS share. All other
 `volume` subcommands pass straight through.
 
-wslc-remote adds exactly two commands of its own, both `_`-prefixed so they can never collide
-with a current or future `wslc` subcommand: `wslc _check` and `wslc _help`.
+wslc-remote adds a few commands of its own, all `_`-prefixed so they can never collide with a
+current or future `wslc` subcommand: `wslc _check` and `wslc _help`, plus three for tools that
+mount the NFS export themselves (for example a container engine that drives its own `wslc`
+session):
+
+```bash
+wslc _serve ~/proj --json   # start (or reuse) a server; prints where it is:
+# {"dir":"/home/me/proj","address":"127.0.0.1","port":12049,"export":"/home/me/proj","readOnly":false,"pid":1234}
+wslc _serve ~/data --ro     # read-only export, a separate server
+wslc _served [--json]       # list served directories
+wslc _unserve ~/proj        # stop serving
+```
+
+Mount the export in a `wslc` session with `mount -i -t nfs -o
+vers=3,addr=127.0.0.1,port=PORT,mountport=PORT,mountvers=3,mountproto=tcp,proto=tcp,nolock,hard
+:EXPORT TARGET`. A server is shared by `_serve` and `run -v` of the same directory, and it keeps
+running until neither needs it: `_unserve` leaves it up while a `wslc` volume still uses it, and
+`wslc volume remove` leaves it up while it's still `_serve`d.
 
 ## How it works
 
@@ -113,9 +99,9 @@ volume.
 | Variable | Default | |
 |---|---|---|
 | `WSLC` | `wslc.exe` on PATH, else `/mnt/c/Program Files/WSL/wslc.exe` | path to the real wslc CLI |
-| `WSLC_REMOTE_UNFSD` | `unfsd` | path to the unfsd binary |
+| `WSLC_REMOTE_UNFSD` | `wslc-remote-unfsd` next to `wslc`, else on PATH | path to a patched unfsd binary (see Requirements) |
 | `WSLC_REMOTE_BASE_PORT` | `12049` | first port in the range used for NFS servers |
-| `WSLC_REMOTE_STATE` | `~/.local/state/wslc-remote` | share state, lifecycle locks, logs, exports |
+| `WSLC_REMOTE_STATE` | `~/.local/state/wslc-remote` | share state, logs, exports |
 
 The installer also takes `--dir DIR`, `--ref REF` and `--skip-deps`.
 
@@ -123,11 +109,9 @@ The installer also takes `--dir DIR`, `--ref REF` and `--skip-deps`.
 
 ```sh
 wslc volume prune           # tear down any remaining NFS shares first
-rm -f ~/.local/bin/wslc ~/.local/bin/container ~/.local/bin/unfsd
+rm -f ~/.local/bin/wslc ~/.local/bin/container ~/.local/bin/wslc-remote-unfsd
 rm -rf ~/.local/state/wslc-remote
 ```
-
-`unfsd` was installed separately — remove it with your package manager if you don't want it.
 
 ## Support
 
