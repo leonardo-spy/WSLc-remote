@@ -12,6 +12,11 @@
 #                 share, then the real `wslc` command is exec'd. Multiple binds
 #                 are handled; named volumes / tmpfs / non-dir sources pass
 #                 through untouched.
+#   start, restart
+#                 Bring back the NFS shares the containers use, then run the real
+#                 command. After WSL or the runtime VM restarts, a share's server
+#                 and mount are gone, and the container would start on the
+#                 runtime VM's empty volume directory instead of the host's.
 #   volume        `remove`/`prune` also tear down (and reconcile) the matching
 #                 wslc-remote NFS share; every other volume subcommand passes
 #                 straight through to `wslc volume`.
@@ -21,6 +26,9 @@
 #                 subcommand: `_check` (verify dependencies), `_help`, and
 #                 `_serve`/`_unserve`/`_served` (serve a folder over NFS without
 #                 mounting it, for tools that mount it in their own session).
+#
+# `wslc container run|create|start|restart` are handled the same way, and a
+# `--session NAME` given before the command applies to all of it.
 #
 # Why: wslc runs containers in a *separate* VM, so a `-v` host bind crosses that
 # boundary over virtiofs. wslc's own named volumes use the `guest` driver, which
@@ -66,6 +74,8 @@ STATE_DIR="${WSLC_REMOTE_STATE:-$HOME/.local/state/wslc-remote}"
 SHARES_DIR="$STATE_DIR/shares"
 BASE_PORT="${WSLC_REMOTE_BASE_PORT:-12049}"
 LOOPBACK="127.0.0.1"
+LOCK_WAIT=60    # seconds to wait for another command using the same share
+HOLD_MAX=120    # seconds a starting container may keep its shares locked
 
 # Resolve the Windows wslc CLI (PATH first, then the default install location).
 # Note wslc-remote installs itself as `wslc`, so we deliberately look for
@@ -87,6 +97,14 @@ else
   fi
   unset _self _target
 fi
+
+# Global wslc options given before the command (`--session NAME`, parsed at the
+# bottom). Every wslc call wslc-remote makes passes them on, so everything it
+# does happens in that session.
+WSLC_GLOBAL=()
+CUR_SESSION=""
+# wslc_cli <args...> : run the real wslc with those global options.
+wslc_cli() { "$WSLC" ${WSLC_GLOBAL[@]+"${WSLC_GLOBAL[@]}"} "$@"; }
 
 # NFS options for the runtime VM's `mount(2)`. `mount -i` bypasses /sbin/mount.nfs
 # (which can hang on a portmapper probe over forwarded loopback) and issues the
@@ -112,19 +130,27 @@ die()  { printf '\033[31m[wslc-remote] error:\033[0m %s\n' "$*" >&2; exit 1; }
 # terminal: `wslc system session run` keeps the session channel open until it
 # sees stdin EOF, so with an interactive TTY it would hang *after* the remote
 # command (e.g. `mount`) has already finished. The interactive container run
-# uses a separate `exec "$WSLC" ...` path that intentionally keeps the TTY.
-session_run() { "$WSLC" system session run "$@" </dev/null; }
+# uses a separate `exec "$WSLC" ...` path that intentionally keeps the TTY. With
+# SESSION_TIMEOUT=<seconds> set, the call gives up after that long.
+session_run() {
+  ${SESSION_TIMEOUT:+timeout "$SESSION_TIMEOUT"} "$WSLC" ${WSLC_GLOBAL[@]+"${WSLC_GLOBAL[@]}"} \
+    system session run "$@" </dev/null
+}
 
 # vol_name_for <hostdir> [ro] : stable per-share volume name. The read-only flag
 # is folded into the hash so a read-only and a read-write share of the same host
 # directory get distinct volumes/servers (distinct export modes) and never reuse
-# each other's state. rw names are unchanged from before (no suffix).
+# each other's state. So is a --session: sessions don't share volumes. rw names
+# in wslc's default session are unchanged from before (no suffix).
 vol_name_for() {
   local key="$1"
   [[ "${2:-}" == ro ]] && key="$1"$'\037'"ro"
+  [[ -n "$CUR_SESSION" ]] && key="$key"$'\037'"session=$CUR_SESSION"
   printf 'wslcr_%s' "$(printf '%s' "$key" | sha1sum | cut -c1-12)"
 }
 ensure_state() { mkdir -p "$SHARES_DIR"; }
+# session_label <session> : the session's name for messages.
+session_label() { if [[ -n "$1" ]]; then echo "session '$1'"; else echo "wslc's default session"; fi; }
 
 # ---------------------------------------------------------------------------
 # Server management (single backend: userspace unfsd).
@@ -145,16 +171,19 @@ ensure_server() {
 # `--mount ...,readonly`) so a `:ro` source can't be written through the
 # unauthenticated NFS export. `rw` binds keep `no_root_squash` (dockerd's
 # volume-init chown/chmod, applied as the invoking user via -s, must succeed).
-# `insecure` permits the runtime VM's unprivileged source port.
+# `insecure` permits the runtime VM's unprivileged source port. The path is
+# quoted, so a directory with spaces can be exported.
 start_nfsd() {
   local vol="$1" dir="$2" port="$3" ro="${4:-}"
   local ef="$STATE_DIR/$vol.exports" opts
   if [[ "$ro" == ro ]]; then opts="ro,insecure"; else opts="rw,no_root_squash,insecure"; fi
-  printf '%s %s(%s)\n' "$dir" "$LOOPBACK" "$opts" >"$ef"
+  printf '"%s" %s(%s)\n' "$dir" "$LOOPBACK" "$opts" >"$ef"
   # stdin from /dev/null so a caller that captures our output (e.g. `wsl.exe --
-  # wslc _serve ... --json` from Windows) isn't kept waiting on the server.
-  nohup "$UNFSD_BIN" -s -p -t -d -l "$LOOPBACK" -n "$port" -m "$port" -e "$ef" \
-      </dev/null >"$STATE_DIR/$vol.log" 2>&1 &
+  # wslc _serve ... --json` from Windows) isn't kept waiting on the server. The
+  # server mustn't inherit our lifecycle locks: it would hold them for good.
+  ( unlock_lifecycle
+    exec nohup "$UNFSD_BIN" -s -p -t -d -l "$LOOPBACK" -n "$port" -m "$port" -e "$ef" \
+      </dev/null >"$STATE_DIR/$vol.log" 2>&1 ) &
   NFSD_PID=$!
 }
 
@@ -162,24 +191,52 @@ start_nfsd() {
 #   DIR PORT PID RO  the served directory and its unfsd
 #   VOLUME           the wslc guest volume NFS-mounted from it (`run`/`create`), or empty
 #   SERVED           1 if it was also requested with `_serve`
+#   SESSION          the --session its volume lives in (empty: wslc's default session)
 # A server is stopped only once neither owner (VOLUME, SERVED) still needs it.
+# The file is replaced in one rename, so a concurrent reader never sees half of it.
 write_state() {
-  local key="$1"
+  local key="$1" tmp
+  tmp="$(mktemp "$SHARES_DIR/.$key.XXXXXX")" || die "cannot write share state in $SHARES_DIR"
   {
     printf 'DIR=%q\n' "$2"; printf 'VOLUME=%q\n' "$3"; printf 'PORT=%q\n' "$4"
     printf 'PID=%q\n' "$5"; printf 'RO=%q\n' "$6"; printf 'SERVED=%q\n' "$7"
-  } >"$SHARES_DIR/$key.env"
+    printf 'SESSION=%q\n' "${8:-}"
+  } >"$tmp" && mv -f "$tmp" "$SHARES_DIR/$key.env" || { rm -f "$tmp"; die "cannot write $SHARES_DIR/$key.env"; }
 }
 
-# load_state <key> : read a share's state into DIR VOLUME PORT PID RO SERVED.
+# load_state <key> : read a share's state into DIR VOLUME PORT PID RO SERVED SESSION.
 load_state() {
-  DIR="" VOLUME="" PORT="" PID="" RO="" SERVED=""
+  DIR="" VOLUME="" PORT="" PID="" RO="" SERVED="" SESSION=""
   [[ -f "$SHARES_DIR/$1.env" ]] || return 1
   # shellcheck disable=SC1090
   source "$SHARES_DIR/$1.env"
 }
 
-server_healthy() { kill -0 "${1:-0}" 2>/dev/null && [[ -n "${2:-}" ]] && port_is_up "$2"; }
+# A share's unfsd is recognised by its command line, which names the share's own
+# exports file, and by its listening socket. A reused pid, or another process
+# that took the port, never passes for it, so it is never signalled.
+# server_port <pid> <key> : if <pid> is an unfsd serving <key>, print its port.
+server_port() {
+  local -a argv=()
+  [[ "$1" =~ ^[1-9][0-9]*$ ]] || return 1
+  mapfile -t argv < <(tr '\0' '\n' 2>/dev/null <"/proc/$1/cmdline")
+  [[ ${#argv[@]} -eq 13 && "${argv[*]:1:7}" == "-s -p -t -d -l $LOOPBACK -n" ]] || return 1
+  [[ "${argv[9]}" == -m && "${argv[10]}" == "${argv[8]}" && "${argv[11]}" == -e ]] || return 1
+  [[ "${argv[12]}" == "$STATE_DIR/$2.exports" ]] && echo "${argv[8]}"
+}
+
+# listens_on <pid> <port> : <pid> itself has a listening TCP socket on <port>.
+listens_on() {
+  local hex inode
+  printf -v hex ':%04X' "$2"
+  for inode in $(awk -v p="$hex" '$2 ~ p"$" && $4 == "0A" { print $10 }' /proc/net/tcp /proc/net/tcp6 2>/dev/null); do
+    [[ -n "$(find "/proc/$1/fd" -lname "socket:\[$inode\]" -print -quit 2>/dev/null)" ]] && return 0
+  done
+  return 1
+}
+
+# server_healthy <pid> <port> <key> : <pid> is the key's unfsd, listening on <port>.
+server_healthy() { [[ -n "${2:-}" && "$(server_port "${1:-}" "$3")" == "$2" ]] && listens_on "$1" "$2"; }
 # server_current <pid> : the server runs the unfsd binary wslc uses now, not one
 # an older wslc-remote started (possibly a stock unfsd, which empties files).
 server_current() {
@@ -188,14 +245,23 @@ server_current() {
   [[ "$(readlink -f "/proc/$1/exe" 2>/dev/null)" == "$(readlink -f "$want")" ]]
 }
 
+# kill_server <key> : stop each running unfsd of the share (normally just the
+# recorded one, but a crash can leave another behind) and wait for it to exit, so
+# its port is free again.
+kill_server() {
+  local f pid i
+  for f in $(grep -lsF -- "$STATE_DIR/$1.exports" /proc/[0-9]*/cmdline 2>/dev/null || true); do
+    pid="${f#/proc/}"; pid="${pid%/cmdline}"
+    server_port "$pid" "$1" >/dev/null || continue
+    log "stopping NFS server (pid $pid)"; kill "$pid" 2>/dev/null || true
+    for (( i=0; i<50; i++ )); do server_port "$pid" "$1" >/dev/null || break; sleep 0.1; done
+  done
+}
+
 # stop_server <key> : stop a share's unfsd and forget the share.
 stop_server() {
-  local key="$1" DIR VOLUME PORT PID RO SERVED
-  load_state "$key" || return 0
-  if [[ -n "${PID:-}" ]] && kill -0 "$PID" 2>/dev/null; then
-    log "stopping NFS server (pid $PID)"; kill "$PID" 2>/dev/null || true
-  fi
-  rm -f "$SHARES_DIR/$key.env" "$STATE_DIR/$key.log" "$STATE_DIR/$key.exports"
+  kill_server "$1"
+  rm -f "$SHARES_DIR/$1.env" "$STATE_DIR/$1.log" "$STATE_DIR/$1.exports"
 }
 
 alloc_port() {
@@ -210,20 +276,117 @@ alloc_port() {
 }
 
 port_is_up()  { timeout 3 bash -c "exec 3<>/dev/tcp/$LOOPBACK/$1" 2>/dev/null; }
-vol_mounted() { session_run sh -c "grep -q ' /var/lib/docker/volumes/$1/_data nfs ' /proc/mounts" 2>/dev/null; }
+
+# mount_healthy <vol> <dir> <port> : the volume's backing store is an NFS mount
+# from the server on <port> that reaches <dir>. Being listed in /proc/mounts isn't
+# enough: a mount whose server went away, or that holds a stale file handle, still
+# is. So stat its root on the server (--cached=never) and compare with <dir>. The
+# timeout covers a `hard` mount whose server is gone, where stat would block.
+mount_healthy() {
+  local want got
+  want="$(stat -Lc %i "$2" 2>/dev/null)" || return 1
+  got="$(SESSION_TIMEOUT=10 session_run sh -c "
+    T=/var/lib/docker/volumes/$1/_data
+    grep -q \" \$T nfs .*,port=$3,\" /proc/mounts && stat --cached=never -Lc %i \"\$T/.\"
+  " 2>/dev/null | tr -d '\r\n')" || return 1
+  [[ -n "$got" && "$got" == "$want" ]]
+}
+
+# volume_users <vol> : ids of the running containers that use the volume.
+volume_users() { session_run docker ps -q --filter "volume=$1" | tr -d '\r'; }
+
+# ---------------------------------------------------------------------------
+# Lifecycle locks. Whatever sets up, restores or tears down a share holds the
+# shared barrier ($SHARES_DIR/.lifecycle.lock) plus that share's own lock
+# ($SHARES_DIR/<key>.lock), taken in sorted order so two commands can't deadlock.
+# `volume prune` takes the barrier exclusively, so it never runs alongside any of
+# them. Commands on different shares, and commands that use none, never wait for
+# each other.
+LOCK_FDS=()
+
+# lock_lifecycle shared|exclusive [key...] : take the barrier (shared, or
+# exclusive for `volume prune`), then each key's own lock. Held until
+# unlock_lifecycle, hold_locks, or exit.
+lock_lifecycle() {
+  command -v flock >/dev/null 2>&1 || die "'flock' not found (install util-linux)"
+  ensure_state
+  local mode=-s key
+  [[ "$1" == exclusive ]] && mode=-x
+  shift
+  lock_one "$SHARES_DIR/.lifecycle.lock" "$mode" "other wslc-remote commands to finish"
+  for key in $(printf '%s\n' "$@" | sort -u); do
+    lock_one "$SHARES_DIR/$key.lock" -x "another command using share '$key' to finish"
+  done
+}
+
+# lock_one <file> <-s|-x> <what> : a short wait (the previous command's keeper
+# letting go, see hold_locks) is silent; a longer one says what it waits for.
+lock_one() {
+  local fd
+  exec {fd}>>"$1" || die "cannot open lock file $1"
+  LOCK_FDS+=("$fd")
+  if ! flock -w 2 "$2" "$fd"; then
+    log "waiting for $3"
+    flock -w "$LOCK_WAIT" "$2" "$fd" || die "gave up after ${LOCK_WAIT}s waiting for $3"
+  fi
+}
+
+# unlock_lifecycle : release every lock this process holds.
+unlock_lifecycle() {
+  local fd
+  for fd in ${LOCK_FDS[@]+"${LOCK_FDS[@]}"}; do exec {fd}>&-; done
+  LOCK_FDS=()
+}
+
+# proc_start <pid> : when <pid> started (field 22 of /proc/<pid>/stat). A pid and
+# its start time name one process, even once the pid is reused.
+proc_start() {
+  local line
+  local -a f=()
+  [[ "$1" =~ ^[1-9][0-9]*$ ]] || return 1
+  { read -r line <"/proc/$1/stat"; } 2>/dev/null || return 1
+  read -ra f <<<"${line##*) }"
+  [[ "${f[19]:-}" =~ ^[0-9]+$ ]] && echo "${f[19]}"
+}
+
+# hold_locks [watch...] : hand our locks to a background keeper and drop our own
+# copies; the caller then execs the real command. The keeper holds them until
+# `watch...` succeeds (e.g. the container runs), this process (the real command,
+# by then) exits, or HOLD_MAX seconds pass. So nothing can repair or tear down a
+# share between our checking it and the runtime binding it into the container,
+# and a container that stays attached (`run` without -d, `start -a`) doesn't keep
+# its shares locked for its whole life. Each watch call runs without the locks
+# and gives up after 10s, so a stuck runtime session can't keep them forever.
+hold_locks() {
+  local owner="$BASHPID" since
+  since="$(proc_start "$owner")" || die "internal error: cannot read /proc/$owner/stat"
+  # Fork twice, so the keeper isn't a child of the command we exec.
+  (
+    (
+      exec </dev/null >/dev/null 2>&1
+      end=$((SECONDS + HOLD_MAX))
+      while [[ $SECONDS -lt $end && "$(proc_start "$owner")" == "$since" ]]; do
+        [[ $# -gt 0 ]] && ( unlock_lifecycle; SESSION_TIMEOUT=10 "$@" ) && break
+        sleep 0.25
+      done
+    ) &
+  )
+  unlock_lifecycle
+}
 
 # ---------------------------------------------------------------------------
 # abort_share <vol> <pid> : roll back a partially-created share so that a failure
 # leaves nothing running, mounted, or half-registered — no orphaned unfsd, NFS
 # mount, guest volume, or state file. Safe to call at any failure point; every
-# step is best-effort.
+# step is best-effort. Only for a new share: an existing one's volume may be in
+# use by containers.
 abort_share() {
   local vol="$1" pid="${2:-}"
   warn "cleaning up partial share '$vol'"
   session_run sh -c "umount -f /var/lib/docker/volumes/$vol/_data 2>/dev/null \
     || umount -l /var/lib/docker/volumes/$vol/_data 2>/dev/null || true" >/dev/null 2>&1 || true
-  [[ -n "$pid" ]] && kill "$pid" 2>/dev/null || true
-  "$WSLC" volume remove "$vol" >/dev/null 2>&1 </dev/null \
+  [[ -n "$pid" ]] && server_port "$pid" "$vol" >/dev/null && kill "$pid" 2>/dev/null || true
+  wslc_cli volume remove "$vol" >/dev/null 2>&1 </dev/null \
     || session_run docker volume rm "$vol" >/dev/null 2>&1 || true
   rm -f "$SHARES_DIR/$vol.env" "$STATE_DIR/$vol.log" "$STATE_DIR/$vol.exports"
 }
@@ -231,60 +394,59 @@ abort_share() {
 # ---------------------------------------------------------------------------
 # serve <hostdir> [ro] [key] : start (or reuse) the unfsd serving <hostdir> on
 # $LOOPBACK, without mounting it anywhere. Sets SERVE_DIR, SERVE_KEY, SERVE_PORT,
-# SERVE_PID, SERVE_RO and SERVE_FRESH (1 if a new server was started). The share's
-# state is written with the existing owners kept. Runs in the caller's (main)
-# shell, not a command substitution, so a die() aborts wslc-remote.
+# SERVE_PID and SERVE_RO. The share's state is written with the existing owners
+# kept. Runs in the caller's (main) shell, not a command substitution, so a die()
+# aborts wslc-remote. The caller holds the share's lock.
 serve() {
   [[ $# -ge 1 ]] || die "internal error: serve() needs a host directory"
   ensure_state; ensure_server
-  local dir ro key DIR VOLUME PORT PID RO SERVED
+  local dir ro key DIR VOLUME PORT PID RO SERVED SESSION
   dir="$(cd "$1" 2>/dev/null && pwd)" || die "no such directory: $1"
   ro="${2:-}"
   key="${3:-$(vol_name_for "$dir" "$ro")}"
-  SERVE_DIR="$dir"; SERVE_KEY="$key"; SERVE_RO="$ro"; SERVE_FRESH=0
+  SERVE_DIR="$dir"; SERVE_KEY="$key"; SERVE_RO="$ro"
+  load_state "$key" || SESSION="$CUR_SESSION"
 
   # Idempotent: reuse a healthy existing server running the current unfsd.
-  if load_state "$key"; then
-    if server_healthy "$PID" "$PORT"; then
-      if server_current "$PID"; then
-        SERVE_PORT="$PORT"; SERVE_PID="$PID"
-        return 0
-      fi
-      log "restarting the NFS server for $dir: it runs an outdated unfsd"
+  if server_healthy "$PID" "$PORT" "$key"; then
+    if server_current "$PID"; then
+      SERVE_PORT="$PORT"; SERVE_PID="$PID"
+      return 0
     fi
-    [[ -n "${PID:-}" ]] && kill "$PID" 2>/dev/null || true
+    log "restarting the NFS server for $dir: it runs an outdated unfsd"
   fi
+  kill_server "$key"
 
-  local port
-  port="$(alloc_port)"
-  log "serving $dir over NFS on $LOOPBACK:$port${ro:+ (read-only)}"
-  start_nfsd "$key" "$dir" "$port" "$ro"
-  local pid=$NFSD_PID
+  # Use the recorded port again when it's free: an NFS mount still using it (under
+  # a running container) then reconnects to the new server by itself.
+  local port="$PORT" pid i try
+  for (( try=0; try<3; try++ )); do
+    if [[ -z "$port" ]] || port_is_up "$port"; then port="$(alloc_port)"; fi
+    log "serving $dir over NFS on $LOOPBACK:$port${ro:+ (read-only)}"
+    start_nfsd "$key" "$dir" "$port" "$ro"
+    pid=$NFSD_PID
 
-  # Wait for OUR server to accept connections. Bail out the moment it dies (e.g.
-  # it couldn't bind the port): otherwise a *different* server already listening
-  # on $port would satisfy port_is_up and we'd mount against the wrong export.
-  local i
-  for (( i=0; i<50; i++ )); do
-    kill -0 "$pid" 2>/dev/null || break
-    port_is_up "$port" && break
-    sleep 0.1
+    # Wait for OUR server to listen. Bail out the moment it dies (e.g. it couldn't
+    # bind the port): a *different* server already listening on $port doesn't
+    # count, or we'd mount against the wrong export.
+    for (( i=0; i<50; i++ )); do
+      kill -0 "$pid" 2>/dev/null || break
+      listens_on "$pid" "$port" && break
+      sleep 0.1
+    done
+    listens_on "$pid" "$port" && break
+    server_port "$pid" "$key" >/dev/null && kill "$pid" 2>/dev/null || true
+    # Another process took the port after alloc_port saw it free: take another one.
+    if port_is_up "$port"; then port=""; continue; fi
+    # A new share leaves nothing behind. An existing one keeps its state (its
+    # containers need it), so a later `start` can try again.
+    [[ -n "$DIR" ]] || rm -f "$STATE_DIR/$key.exports"
+    die "NFS server (unfsd) did not come up on $LOOPBACK:$port (see $STATE_DIR/$key.log)"
   done
-  if ! kill -0 "$pid" 2>/dev/null || ! port_is_up "$port"; then
-    local why="NFS server did not come up on $LOOPBACK:$port (see $STATE_DIR/$key.log)"
-    kill -0 "$pid" 2>/dev/null || why="NFS server (unfsd) exited at startup — port $port may be held by a stale server. See $STATE_DIR/$key.log"
-    # Only a share with a wslc volume has anything in the runtime VM to undo.
-    if [[ -n "${VOLUME:-}" ]]; then
-      abort_share "$key" "$pid"
-    else
-      kill "$pid" 2>/dev/null || true
-      rm -f "$SHARES_DIR/$key.env" "$STATE_DIR/$key.exports"
-    fi
-    die "$why"
-  fi
+  [[ $try -lt 3 ]] || die "could not start an NFS server for $dir: the ports it tried were taken"
 
-  write_state "$key" "$dir" "${VOLUME:-}" "$port" "$pid" "$ro" "${SERVED:-}"
-  SERVE_PORT="$port"; SERVE_PID="$pid"; SERVE_FRESH=1
+  write_state "$key" "$dir" "${VOLUME:-}" "$port" "$pid" "$ro" "${SERVED:-}" "$SESSION"
+  SERVE_PORT="$port"; SERVE_PID="$pid"
 }
 
 # ---------------------------------------------------------------------------
@@ -293,71 +455,96 @@ serve() {
 # invoked while rewriting host binds during `run`/`create`. Serves <hostdir>
 # (reusing a running server, e.g. one started by `_serve`), then NFS-mounts it on
 # a wslc guest volume's backing store. Like serve(), runs in the main shell so a
-# die() aborts instead of silently falling back to a plain `wslc` command.
+# die() aborts instead of silently falling back to a plain `wslc` command. Also
+# brings an existing share's server and mount back (see handle_start), without
+# ever removing its volume: containers use it. The caller holds the share's lock.
 share() {
   [[ $# -ge 1 ]] || die "internal error: share() needs a host directory"
-  local DIR VOLUME PORT PID RO SERVED
+  local DIR VOLUME PORT PID RO SERVED SESSION users
   serve "$@"
   local vol="$SERVE_KEY"
+  load_state "$vol" || true
 
-  if [[ $SERVE_FRESH -eq 0 ]] && vol_mounted "$vol"; then
+  if mount_healthy "$vol" "$SERVE_DIR" "$SERVE_PORT"; then
     log "reusing share: $SERVE_DIR -> volume '$vol' (port $SERVE_PORT)"
     SHARE_VOL="$vol"; return 0
   fi
 
-  log "creating wslc guest volume '$vol' and NFS-mounting its backing store"
-  "$WSLC" volume create --driver guest "$vol" >/dev/null 2>&1 </dev/null || true
-  # A fresh server means any existing mount points at a dead one: replace it.
+  # The mount is missing (new share, or WSL / the runtime VM restarted) or stale.
+  # Don't replace it under a running container: that would keep using the old
+  # mount, or the empty directory beneath it.
+  users="$(volume_users "$vol")" || die "cannot tell which containers use volume '$vol'"
+  [[ -z "$users" ]] || die "the NFS mount behind volume '$vol' is missing or stale, but running container(s) use it: ${users//$'\n'/ }. Stop them ('wslc stop ...') and try again."
+  if [[ -n "${VOLUME:-}" ]]; then
+    log "NFS-mounting the backing store of volume '$vol' again"
+  else
+    log "creating wslc guest volume '$vol' and NFS-mounting its backing store"
+  fi
+  wslc_cli volume create --driver guest "$vol" >/dev/null 2>&1 </dev/null || true
   if ! session_run sh -c "
     T=/var/lib/docker/volumes/$vol/_data
     mkdir -p \"\$T\"
-    if grep -q \" \$T nfs \" /proc/mounts; then
-      [ $SERVE_FRESH -eq 1 ] || exit 0
-      umount -f \"\$T\" 2>/dev/null || umount -l \"\$T\"
-    fi
+    if grep -q \" \$T nfs \" /proc/mounts; then umount -f \"\$T\" 2>/dev/null || umount -l \"\$T\"; fi
     $(reach_snippet "$SERVE_PORT")
-    mount -i -t nfs -o $(nfs_opts "$SERVE_PORT") :$SERVE_DIR \"\$T\"
-  "; then
-    load_state "$vol" || true
+    mount -i -t nfs -o $(nfs_opts "$SERVE_PORT") $(printf '%q' ":$SERVE_DIR") \"\$T\"
+  " || ! mount_healthy "$vol" "$SERVE_DIR" "$SERVE_PORT"; then
+    if [[ -n "${VOLUME:-}" ]]; then
+      :   # an existing share keeps its volume and state; `start` can try again
     # Leave a server that `_serve` still needs running; just undo the volume.
-    if [[ "${SERVED:-}" == 1 ]]; then
-      "$WSLC" volume remove "$vol" >/dev/null 2>&1 </dev/null || true
-      write_state "$vol" "$DIR" "" "$PORT" "$PID" "$RO" "$SERVED"
+    elif [[ "${SERVED:-}" == 1 ]]; then
+      wslc_cli volume remove "$vol" >/dev/null 2>&1 </dev/null || true
+      write_state "$vol" "$DIR" "" "$PORT" "$PID" "$RO" "$SERVED" "$SESSION"
     else
       abort_share "$vol" "$SERVE_PID"
     fi
     die "failed to NFS-mount volume backing store (see $STATE_DIR/$vol.log)"
   fi
 
-  load_state "$vol" || true
-  write_state "$vol" "$SERVE_DIR" "$vol" "$SERVE_PORT" "$SERVE_PID" "$SERVE_RO" "${SERVED:-}"
+  write_state "$vol" "$SERVE_DIR" "$vol" "$SERVE_PORT" "$SERVE_PID" "$SERVE_RO" "${SERVED:-}" "$SESSION"
   log "share ready: $SERVE_DIR -> volume '$vol'"
   SHARE_VOL="$vol"
 }
 
+# restore_share <vol> : bring back a recorded share before its containers start.
+restore_share() {
+  local DIR VOLUME PORT PID RO SERVED SESSION
+  load_state "$1" || return 0
+  [[ "$SESSION" == "$CUR_SESSION" ]] || die "share '$1' belongs to $(session_label "$SESSION"), not to $(session_label "$CUR_SESSION"): give the same --session it was created with (none, if it was created without one)"
+  [[ -d "$DIR" ]] || die "cannot restore share '$1': its directory '$DIR' is missing. If it's on a drive or path that isn't mounted yet, mount it and try again; if it's gone for good, remove the share and its containers with 'wslc volume remove $1'."
+  share "$DIR" "$RO" "$1"
+}
+
 # ---------------------------------------------------------------------------
 # stop_share <vol> : tear down a share's wslc volume (removing containers that
-# still use it), then stop its server unless `_serve` still needs it.
+# still use it), then stop its server unless `_serve` still needs it. Never
+# stuck on a server it can't verify: that one isn't signalled, and the share is
+# forgotten anyway. The caller holds the share's lock.
 stop_share() {
-  local vol="$1" DIR VOLUME PORT PID RO SERVED
+  local vol="$1" DIR VOLUME PORT PID RO SERVED SESSION
   load_state "$vol" || { warn "no such share: $vol"; return 1; }
+  if [[ "$SESSION" != "$CUR_SESSION" ]]; then
+    warn "not removing share '$vol': it belongs to $(session_label "$SESSION") (give the same --session)"
+    return 1
+  fi
+  log "'$vol' is a wslc-remote share; tearing it down"
   # Guest volumes are docker local volumes in the runtime dockerd; remove any
   # container still holding it (else volume removal fails), then unmount + remove.
   local cids
-  cids="$(session_run docker ps -aq --filter "volume=$vol" 2>/dev/null | tr -d '\r')"
+  cids="$(session_run docker ps -aq --filter "volume=$vol" 2>/dev/null | tr -d '\r')" || true
   if [[ -n "$cids" ]]; then
     log "removing containers using '$vol'"
     # shellcheck disable=SC2086
     session_run docker rm -f $cids >/dev/null 2>&1 || true
   fi
   log "unmounting + removing volume '$vol'"
-  session_run sh -c "umount -f /var/lib/docker/volumes/$vol/_data 2>/dev/null || true" || true
-  "$WSLC" volume remove "$vol" >/dev/null 2>&1 </dev/null \
+  session_run sh -c "umount -f /var/lib/docker/volumes/$vol/_data 2>/dev/null \
+    || umount -l /var/lib/docker/volumes/$vol/_data 2>/dev/null || true" || true
+  wslc_cli volume remove "$vol" >/dev/null 2>&1 </dev/null \
     || session_run docker volume rm "$vol" >/dev/null 2>&1 \
     || warn "could not remove volume '$vol' (a container may still use it)"
   if [[ "${SERVED:-}" == 1 ]]; then
     log "keeping NFS server (pid $PID): $DIR is still served for '_serve'"
-    write_state "$vol" "$DIR" "" "$PORT" "$PID" "$RO" "$SERVED"
+    write_state "$vol" "$DIR" "" "$PORT" "$PID" "$RO" "$SERVED" "$SESSION"
   else
     stop_server "$vol"
   fi
@@ -403,10 +590,13 @@ parse_serve_args() {
 # _serve DIR [--ro] [--json] : serve DIR (read-only with --ro) and print where.
 serve_cmd() {
   VERB=_serve; parse_serve_args "$@"
-  local DIR VOLUME PORT PID RO SERVED
-  serve "$SA_DIR" "$SA_RO"
+  local dir DIR VOLUME PORT PID RO SERVED SESSION
+  dir="$(cd "$SA_DIR" 2>/dev/null && pwd)" || die "no such directory: $SA_DIR"
+  lock_lifecycle shared "$(vol_name_for "$dir" "$SA_RO")"
+  serve "$dir" "$SA_RO"
   load_state "$SERVE_KEY" || true
-  write_state "$SERVE_KEY" "$SERVE_DIR" "${VOLUME:-}" "$SERVE_PORT" "$SERVE_PID" "$SERVE_RO" 1
+  write_state "$SERVE_KEY" "$SERVE_DIR" "${VOLUME:-}" "$SERVE_PORT" "$SERVE_PID" "$SERVE_RO" 1 "$SESSION"
+  unlock_lifecycle
   if [[ $SA_JSON -eq 1 ]]; then
     share_json "$SERVE_DIR" "$SERVE_PORT" "$SERVE_PID" "$SERVE_RO"; echo
   else
@@ -419,12 +609,13 @@ serve_cmd() {
 unserve_cmd() {
   VERB=_unserve; parse_serve_args "$@"
   ensure_state
-  local dir key DIR VOLUME PORT PID RO SERVED
+  local dir key DIR VOLUME PORT PID RO SERVED SESSION
   dir="$(cd "$SA_DIR" 2>/dev/null && pwd)" || dir="$SA_DIR"
   key="$(vol_name_for "$dir" "$SA_RO")"
+  lock_lifecycle shared "$key"
   load_state "$key" || { log "$dir is not served${SA_RO:+ read-only}"; return 0; }
   if [[ -n "${VOLUME:-}" ]]; then
-    write_state "$key" "$DIR" "$VOLUME" "$PORT" "$PID" "$RO" ""
+    write_state "$key" "$DIR" "$VOLUME" "$PORT" "$PID" "$RO" "" "$SESSION"
     log "$dir is still used by wslc volume '$VOLUME'; its server stays up until 'wslc volume remove $VOLUME'"
   else
     stop_server "$key"
@@ -439,13 +630,13 @@ served_cmd() {
     case "$a" in --json) json=1 ;; *) die "unknown argument '$a' (see: wslc _help)" ;; esac
   done
   ensure_state
-  local f key running first=1 DIR VOLUME PORT PID RO SERVED
+  local f key running first=1 DIR VOLUME PORT PID RO SERVED SESSION
   [[ $json -eq 1 ]] && printf '['
   for f in "$SHARES_DIR"/*.env; do
     [[ -e "$f" ]] || continue
     key="$(basename "$f" .env)"
     load_state "$key" || continue
-    if server_healthy "$PID" "$PORT"; then running=true; else running=false; fi
+    if server_healthy "$PID" "$PORT" "$key"; then running=true; else running=false; fi
     if [[ $json -eq 1 ]]; then
       [[ $first -eq 1 ]] || printf ','
       share_json "$DIR" "$PORT" "$PID" "$RO" "$running"
@@ -470,22 +661,25 @@ is_host_path() {
   esac
 }
 
-# Given a bind source that is a host directory, NFS-ify it and set NFSIFY_VOL to
-# the guest volume name (return 0). `ro` ("ro" or empty) is propagated so a
-# read-only bind is exported read-only. On any non-host-dir / non-existent
-# source, set nothing and return 1 so the caller keeps the original source.
+# Given a bind source that is a host directory, set NFSIFY_VOL to the guest
+# volume it becomes (return 0), and queue the directory in SHARE_DIRS / SHARE_ROS
+# / SHARE_KEYS: run_wslc shares them all once it has seen every bind, holding
+# their locks. `ro` ("ro" or empty) is propagated so a read-only bind is exported
+# read-only. On any non-host-dir / non-existent source, set nothing and return 1
+# so the caller keeps the original source.
 nfsify_dir() {
   local src="$1" ro="${2:-}" abs
   is_host_path "$src" || return 1
   abs="$(cd "$src" 2>/dev/null && pwd)" || { warn "bind source is not an existing directory, passing through: $src"; return 1; }
-  share "$abs" "$ro"
-  NFSIFY_VOL="$SHARE_VOL"
+  NFSIFY_VOL="$(vol_name_for "$abs" "$ro")"
+  [[ " ${SHARE_KEYS[*]-} " == *" $NFSIFY_VOL "* ]] && return 0
+  SHARE_DIRS+=("$abs"); SHARE_ROS+=("$ro"); SHARE_KEYS+=("$NFSIFY_VOL")
 }
 
 # Rewrite a `-v`/`--volume` spec "SRC:DST[:opts]" into REWRITE_SPEC (the possibly
 # rewritten spec). Sources that are host directories become the NFS volume name.
 # A `ro` option makes the NFS export read-only too. Called directly (not in a
-# subshell) so a die() in sharing aborts the program.
+# subshell) so nfsify_dir's queue and a die() reach the caller.
 rewrite_v_spec() {
   local spec="$1" src rest opts ro=""
   [[ "$spec" == *:* ]] || { REWRITE_SPEC="$spec"; return; }   # anonymous volume, leave as-is
@@ -498,7 +692,7 @@ rewrite_v_spec() {
 # Convert a `--mount` spec into an equivalent `-v` spec, stored in MOUNT_SPEC
 # (wslc has no --mount flag). Bind sources that are host directories are
 # NFS-ified; volume sources pass through as named volumes. Called directly (not
-# in a subshell) so a die() in sharing aborts the program.
+# in a subshell) so nfsify_dir's queue and a die() reach the caller.
 mount_to_v() {
   local spec="$1" field key val src="" dst="" ro="" type=""
   local -a fields=()
@@ -517,14 +711,61 @@ mount_to_v() {
   if [[ -n "$ro" ]]; then MOUNT_SPEC="$src:$dst:ro"; else MOUNT_SPEC="$src:$dst"; fi
 }
 
+# run_opt_takes_value <option> / run_opt_is_flag <option> : the `run`/`create`
+# options that take a value, and those that don't (wslc 3.0's `wslc run --help`).
+# run_wslc needs them to tell where the options end and the image begins: what
+# follows the image is the container's command, which is left alone.
+run_opt_takes_value() {
+  case "$1" in
+    -[ehlmpuvw]|--cap-add|--cap-drop|--cidfile|--cpus|--dns|--dns-option|--dns-search|--domainname|\
+    --entrypoint|--env|--env-file|--gpus|--health-cmd|--health-interval|--health-retries|\
+    --health-start-period|--health-timeout|--hostname|--ip|--label|--memory|--mount|--name|\
+    --network|--network-alias|--publish|--pull|--restart|--shm-size|--stop-signal|--stop-timeout|\
+    --tmpfs|--ulimit|--user|--volume|--workdir) return 0 ;;
+  esac
+  return 1
+}
+run_opt_is_flag() {
+  case "$1" in
+    -[ditP?]|--detach|--interactive|--tty|--publish-all|--rm|--no-healthcheck|--help) return 0 ;;
+  esac
+  return 1
+}
+
+# prepull_image <image> [policy] : pull <image> now when the real command would
+# (--pull=always, or missing and not present yet), so the pull happens before
+# any share is locked. Progress goes to stderr: stdout may be a protocol stream
+# (e.g. an MCP server run with -i).
+prepull_image() {
+  case "${2:-missing}" in
+    missing) wslc_cli image inspect "$1" >/dev/null 2>&1 </dev/null && return 0 ;;
+    always)  ;;
+    *)       return 0 ;;   # never, or a value wslc will report
+  esac
+  log "pulling $1"
+  wslc_cli pull "$1" </dev/null >&2 || die "failed to pull $1"
+}
+
 # run_wslc <run|create> <args...> : transparently NFS-ify host binds, then run wslc.
+# The binds are rewritten first; then the image is pulled if needed, and the
+# shares are set up holding their locks, which a keeper holds on until the
+# container runs (`run`) or exists (`create`).
 run_wslc() {
   local sub="$1"; shift
   [[ $# -ge 1 ]] || die "usage: wslc $sub <wslc $sub args...>"
   ensure_state
-  local out=() a
+  local out=() a i image="" pull="" unknown=""
+  SHARE_DIRS=() SHARE_ROS=() SHARE_KEYS=()
   while [[ $# -gt 0 ]]; do
     a="$1"
+    # Combined short flags (-it, -dv SPEC): a value-taking one comes last.
+    if [[ "$a" =~ ^-[ditP]+[ditPehlmpuvw]$ ]]; then
+      for (( i=1; i<${#a}-1; i++ )); do out+=("-${a:i:1}"); done
+      a="-${a: -1}"
+    # A short option's value may be attached: -v/src:/dst, -eNAME=VALUE.
+    elif [[ "$a" =~ ^-[ehlmpuvw][^=] ]]; then
+      set -- "${a:0:2}" "${a:2}" "${@:2}"; a="$1"
+    fi
     case "$a" in
       -v|--volume)        shift; [[ $# -gt 0 ]] || die "$a requires an argument"
                           rewrite_v_spec "$1"; out+=(-v "$REWRITE_SPEC") ;;
@@ -532,12 +773,128 @@ run_wslc() {
       --mount)            shift; [[ $# -gt 0 ]] || die "--mount requires an argument"
                           mount_to_v "$1"; out+=(-v "$MOUNT_SPEC") ;;
       --mount=*)          mount_to_v "${a#*=}"; out+=(-v "$MOUNT_SPEC") ;;
-      *)                  out+=("$a") ;;
+      --pull)             shift; [[ $# -gt 0 ]] || die "--pull requires an argument"
+                          out+=(--pull "$1"); pull=$(( ${#out[@]} - 1 )) ;;
+      --pull=*)           out+=(--pull "${a#*=}"); pull=$(( ${#out[@]} - 1 )) ;;
+      --)                 shift; break ;;
+      -*=*)               out+=("$a") ;;
+      -*)                 out+=("$a")
+                          if run_opt_takes_value "$a"; then
+                            shift; [[ $# -gt 0 ]] || die "$a requires an argument"; out+=("$1")
+                          elif ! run_opt_is_flag "$a"; then
+                            unknown="${unknown:-$a}"
+                          fi ;;
+      *)                  break ;;   # the image
     esac
     shift
   done
-  log "wslc $sub ${out[*]}"
-  exec "$WSLC" "$sub" "${out[@]}"
+  # An option wslc-remote doesn't know may take a value, which was then taken for
+  # the image: refuse rather than leave a later bind alone.
+  if [[ -n "$unknown" ]]; then
+    for a in "$@"; do
+      case "$a" in -v*|--volume*|--mount*|-[ditP]*v)
+        die "unknown option '$unknown', so wslc-remote can't tell where the image name is. If it takes a value, write it as '${unknown%%=*}=VALUE'." ;;
+      esac
+    done
+  fi
+  [[ $# -gt 0 ]] && { image="$1"; shift; }
+
+  if [[ ${#SHARE_KEYS[@]} -gt 0 ]]; then
+    if [[ -n "$image" && -z "$unknown" ]]; then
+      prepull_image "$image" "${pull:+${out[pull]}}"
+      [[ -z "$pull" || "${out[pull]}" != always ]] || out[pull]=missing
+    fi
+    lock_lifecycle shared "${SHARE_KEYS[@]}"
+    for i in "${!SHARE_KEYS[@]}"; do share "${SHARE_DIRS[i]}" "${SHARE_ROS[i]}" "${SHARE_KEYS[i]}"; done
+  fi
+  [[ -z "$image" ]] || out+=("$image" "$@")
+  log "wslc ${WSLC_GLOBAL[*]+${WSLC_GLOBAL[*]} }$sub ${out[*]}"
+  if [[ ${#SHARE_KEYS[@]} -gt 0 ]]; then
+    if [[ "$sub" == run ]]; then
+      # Until a container that wasn't running before runs with the shares.
+      local before
+      before="$(volume_users "${SHARE_KEYS[0]}")" || die "cannot list the runtime's containers"
+      hold_locks new_volume_user "${SHARE_KEYS[0]}" "${before//$'\n'/ }"
+    else
+      hold_locks   # until `create` returns, so `volume prune` can't take the volumes first
+    fi
+  fi
+  exec "$WSLC" ${WSLC_GLOBAL[@]+"${WSLC_GLOBAL[@]}"} "$sub" "${out[@]}"
+}
+
+# new_volume_user <vol> <ids> : a container not among <ids> runs with the volume.
+new_volume_user() {
+  local id
+  for id in $(volume_users "$1" 2>/dev/null || true); do
+    [[ " $2 " == *" $id "* ]] || return 0
+  done
+  return 1
+}
+
+# ---------------------------------------------------------------------------
+# handle_start <start|restart> <args...> : bring back the NFS shares the
+# containers use, then run the real command. A container that uses none starts
+# straight away, without locking; otherwise only its shares are locked.
+handle_start() {
+  local sub="$1" a skip=0 key
+  local -a ids=()
+  shift
+  for a in "$@"; do
+    if [[ $skip -eq 1 ]]; then skip=0; continue; fi
+    case "$a" in
+      -s|--signal|-t|--timeout) [[ "$sub" == restart ]] && skip=1 ;;
+      -*) ;;
+      *)  ids+=("$a") ;;
+    esac
+  done
+  [[ ${#ids[@]} -gt 0 ]] || exec_native
+  ensure_state
+  container_shares "${ids[@]}" || exit 1
+  [[ ${#CTR_SHARES[@]} -gt 0 ]] || exec_native
+  lock_lifecycle shared "${CTR_SHARES[@]}"
+  for key in "${CTR_SHARES[@]}"; do restore_share "$key"; done
+  if [[ "$sub" == start ]]; then
+    hold_locks containers_running "${CTR_IDS[@]}"
+  else
+    hold_locks   # until `restart` returns: it stops the containers, then starts them
+  fi
+  exec_native
+}
+
+# container_shares <container...> : set CTR_SHARES to the wslc-remote shares
+# among the containers' volumes (once each), and CTR_IDS to the containers that
+# exist (a missing one is left for the real command to report). Fails if a
+# container can't be inspected, or uses a wslc-remote volume this distro has no
+# record of: it would start on the runtime VM's empty volume directory.
+container_shares() {
+  local c out v
+  CTR_SHARES=() CTR_IDS=()
+  for c in "$@"; do
+    if ! out="$(session_run docker inspect --type container \
+        --format '{{range .Mounts}}{{if eq .Type "volume"}}{{println .Name}}{{end}}{{end}}' "$c" 2>&1)"; then
+      [[ "$out" == *"No such container"* ]] && continue
+      warn "cannot inspect container '$c', so its NFS shares can't be checked: ${out//$'\r'/}"
+      return 1
+    fi
+    CTR_IDS+=("$c")
+    while IFS= read -r v; do
+      v="${v%$'\r'}"
+      [[ -n "$v" ]] || continue
+      if [[ -f "$SHARES_DIR/$v.env" ]]; then
+        [[ " ${CTR_SHARES[*]-} " == *" $v "* ]] || CTR_SHARES+=("$v")
+      elif [[ "$v" =~ ^wslcr_[0-9a-f]{12}$ ]]; then
+        warn "container '$c' uses volume '$v', a wslc-remote share with no record in $SHARES_DIR (its state was removed, or it was made from another WSL distro), so it would start on an empty directory instead of your files. Recreate the container, or start it with wslc.exe to use that directory anyway."
+        return 1
+      fi
+    done <<<"$out"
+  done
+}
+
+# containers_running <container...> : all of them are running.
+containers_running() {
+  local out
+  out="$(session_run docker inspect --type container --format '{{.State.Running}}' "$@" 2>/dev/null | tr -d '\r')" || return 1
+  [[ -n "$out" && "$out" != *false* ]]
 }
 
 # handle_volume <volume subcommand> <args...> : a drop-in for `wslc volume` that
@@ -550,46 +907,62 @@ handle_volume() {
     rm|remove)
       shift; ensure_state
       local rc=0 v names=0
-      local -a passthrough=()
+      local -a passthrough=() tracked=()
       for v in "$@"; do
         if [[ "$v" == -* ]]; then passthrough+=("$v"); continue; fi
         if [[ -f "$SHARES_DIR/$v.env" ]]; then
-          log "'$v' is a wslc-remote share; tearing it down"
-          stop_share "$v" || rc=1
+          tracked+=("$v")
         else
           passthrough+=("$v"); names=$((names+1))
         fi
       done
-      [[ $names -gt 0 ]] && { "$WSLC" volume remove "${passthrough[@]}" || rc=1; }
+      if [[ ${#tracked[@]} -gt 0 ]]; then
+        lock_lifecycle shared "${tracked[@]}"
+        for v in "${tracked[@]}"; do stop_share "$v" || rc=1; done
+        unlock_lifecycle
+      fi
+      [[ $names -gt 0 ]] && { wslc_cli volume remove "${passthrough[@]}" || rc=1; }
       exit $rc ;;
     prune)
       shift; ensure_state
-      "$WSLC" volume prune "$@" || true
+      # Exclusively: no share is being set up or restored meanwhile, whose volume
+      # no container uses yet.
+      lock_lifecycle exclusive
+      wslc_cli volume prune "$@" || true
       reconcile_shares
       exit 0 ;;
-    *) exec "$WSLC" volume "$@" ;;
+    *) exec_native ;;
   esac
 }
 
-# Drop any share whose backing wslc volume no longer exists (e.g. removed by a
-# bare `wslc volume remove`/`prune`): stop its server and delete its state, unless
-# `_serve` still needs the server.
+# Drop any share of this session whose backing wslc volume no longer exists (e.g.
+# removed by a bare `wslc volume remove`/`prune`): stop its server and delete its
+# state, unless `_serve` still needs the server. A share whose volume still exists
+# is kept even with nothing mounted on it: after WSL or the runtime VM restarted,
+# its containers' next `start` brings it back. Also deletes the lock files of
+# shares that are gone. The caller holds the lifecycle barrier exclusively.
 reconcile_shares() {
   ensure_state
-  local f vol DIR VOLUME PORT PID RO SERVED
+  local f vol vols DIR VOLUME PORT PID RO SERVED SESSION
+  vols="$(session_run docker volume ls -q | tr -d '\r')" || { warn "cannot list the runtime's volumes; shares not reconciled"; return 0; }
   for f in "$SHARES_DIR"/*.env; do
     [[ -e "$f" ]] || continue
     vol="$(basename "$f" .env)"
     load_state "$vol" || continue
-    [[ -n "${VOLUME:-}" ]] || continue
-    if ! vol_mounted "$vol"; then
+    [[ -n "${VOLUME:-}" && "$SESSION" == "$CUR_SESSION" ]] || continue
+    if ! grep -Fxq -- "$vol" <<<"$vols"; then
       if [[ "${SERVED:-}" == 1 ]]; then
-        write_state "$vol" "$DIR" "" "$PORT" "$PID" "$RO" "$SERVED"
+        write_state "$vol" "$DIR" "" "$PORT" "$PID" "$RO" "$SERVED" "$SESSION"
       else
         log "share '$vol' backing volume gone; stopping server + cleaning state"
         stop_server "$vol"
       fi
     fi
+  done
+  for f in "$SHARES_DIR"/*.lock; do
+    [[ -e "$f" ]] || continue
+    vol="$(basename "$f" .lock)"; vol="${vol%.restore}"   # .restore.lock: an older wslc-remote's
+    [[ "$vol" == .lifecycle || -f "$SHARES_DIR/$vol.env" ]] || rm -f "$f"
   done
 }
 
@@ -611,11 +984,19 @@ check_deps() {
     _fail "$(unfsd_missing)"
   fi
 
+  if command -v flock >/dev/null 2>&1; then _pass "lifecycle locking: $(command -v flock)"; else _fail "flock not found (install util-linux)"; fi
+
   if "$WSLC" version >/dev/null 2>&1; then _pass "wslc CLI: $WSLC"; else _fail "wslc CLI not found (set \$WSLC or install WSL container support)"; fi
 
   if session_run true >/dev/null 2>&1; then _pass "wslc runtime session works"; else _fail "cannot run in the wslc runtime session"; fi
 
   if session_run sh -c 'modprobe nfs 2>/dev/null; grep -qw nfs /proc/filesystems'; then _pass "runtime VM has an NFS client"; else _fail "runtime VM has no nfs client"; fi
+
+  if session_run stat --cached=never -Lc %i / >/dev/null 2>&1; then
+    _pass "runtime VM can check NFS mounts (stat --cached=never)"
+  else
+    _fail "runtime VM's stat lacks --cached=never, needed to check a share before (re)starting a container"
+  fi
 
   # The whole data path depends on the runtime VM reaching this distro over
   # 127.0.0.1. Test that capability directly instead of requiring a specific WSL
@@ -627,7 +1008,7 @@ check_deps() {
     probe_exports="$STATE_DIR/_check.exports"
     probe_port="$(alloc_port)"
     printf 'one\n' >"$probe_dir/probe"
-    printf '%s %s(rw,insecure)\n' "$probe_dir" "$LOOPBACK" >"$probe_exports"
+    printf '"%s" %s(rw,insecure)\n' "$probe_dir" "$LOOPBACK" >"$probe_exports"
     "$UNFSD_BIN" -s -p -t -d -l "$LOOPBACK" -n "$probe_port" -m "$probe_port" -e "$probe_exports" \
         >"$STATE_DIR/_check.log" 2>&1 &
     probe_pid=$!
@@ -672,10 +1053,15 @@ Commands are handled as follows:
   run, create        Drop-in for 'wslc run'/'wslc create': every host bind mount
                      (-v /host:/ctr, --mount type=bind,...) is transparently
                      served over NFS instead of the slow default virtiofs share.
+  start, restart     Bring back the NFS shares the containers use (gone after
+                     WSL or the runtime VM restarted), then run the real command.
   volume             Drop-in for 'wslc volume': 'remove'/'prune' also tear down
                      the matching wslc-remote NFS share; all else passes through.
   <anything else>    Forwarded unchanged to 'wslc' (inspect, images, logs, exec,
                      ps/list, system, build, pull, help, --help, ...).
+
+'wslc container run|create|start|restart' are handled the same way, and
+'wslc --session NAME ...' does all of it in that session.
 
 wslc-remote-only commands. They all start with '_' so they can never collide
 with a current or future 'wslc' subcommand (bare names like 'status' are NOT
@@ -691,8 +1077,8 @@ intercepted — they pass straight through to 'wslc'):
 
 Dependency: '$UNFSD_NAME', UNFS3's userspace NFSv3 server built with
 wslc-remote's patches by install.sh. Everything else (wslc, WSL localhost
-forwarding, runtime NFS client) is part of a working setup. A stock unfsd isn't
-used: it empties files the container opens to append. Run 'wslc _check' to
+forwarding, runtime NFS client, flock) is part of a working setup. A stock unfsd
+isn't used: it empties files the container opens to append. Run 'wslc _check' to
 verify everything is in place.
 
 Env: WSLC_REMOTE_BASE_PORT (default $BASE_PORT), WSLC_REMOTE_STATE (default $STATE_DIR),
@@ -703,22 +1089,36 @@ Examples:
   container _check               # identical alias installed alongside wslc
   wslc run -v \$(pwd):/work -w /work --rm debian:trixie-slim bash
   wslc run -v \$(pwd):/src:ro -v /home/me/data:/data --rm alpine sh
+  wslc start my-container        # after 'wsl --shutdown': its shares come back first
   wslc inspect my-container      # forwarded straight to the real wslc
   wslc images                    # forwarded straight to the real wslc
   wslc _serve ~/proj --json      # {"dir":"/home/me/proj","address":"127.0.0.1","port":12049,...}
 EOF
 }
 
+ORIG_ARGS=("$@")
+exec_native() { exec "$WSLC" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}; }
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --session)   [[ $# -ge 2 ]] || break; CUR_SESSION="$2"; WSLC_GLOBAL+=("$1" "$2"); shift 2 ;;
+    --session=*) CUR_SESSION="${1#*=}"; WSLC_GLOBAL+=("$1"); shift ;;
+    *)           break ;;
+  esac
+done
 cmd="${1:-}"; shift || true
+if [[ "$cmd" == container ]]; then
+  case "${1:-}" in run|create|start|restart) cmd="$1"; shift ;; esac
+fi
 case "$cmd" in
   run|create)         run_wslc "$cmd" "$@" ;;
+  start|restart)      handle_start "$cmd" "$@" ;;
   volume)             handle_volume "$@" ;;
   _check)             check_deps "$@" ;;
   _serve)             serve_cmd "$@" ;;
   _unserve)           unserve_cmd "$@" ;;
   _served)            served_cmd "$@" ;;
   _help|"")           usage ;;
-  -h|--help|help)     exec "$WSLC" "$cmd" "$@" ;;
+  -h|--help|help)     exec_native ;;
   _*)                 die "unknown wslc-remote command '$cmd' (see: wslc _help)" ;;
-  *)                  exec "$WSLC" "$cmd" "$@" ;;
+  *)                  exec_native ;;
 esac

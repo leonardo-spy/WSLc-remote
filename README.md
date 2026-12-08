@@ -40,6 +40,8 @@ bash install.sh
   the name up yet, it sends an `UNCHECKED` CREATE. Stock UNFS3 answers that by truncating
   the file. The installer patches UNFS3 to truncate only when the client asks for size 0,
   as RFC 1813 says. `wslc _check` tests for this.
+- `flock` (util-linux, part of nearly every distro)
+
 ## Usage
 
 Anything you'd run with `wslc`:
@@ -54,10 +56,16 @@ wslc run -v $(pwd):/src:ro -v /home/me/data:/data --rm alpine sh
 # --mount works as well
 wslc run --mount type=bind,source=$(pwd),target=/work --rm alpine sh
 
+# after `wsl --shutdown` or a reboot, start/restart bring the container's shares back first
+wslc start my-container
+
 # everything else is forwarded straight to the real wslc
 wslc images
 wslc inspect my-container
 ```
+
+`wslc container run|create|start|restart` work the same way, and `wslc --session NAME ...` does
+it all in that session (a share belongs to the session it was made in).
 
 `wslc volume remove` / `wslc volume prune` also tear down the matching NFS share. All other
 `volume` subcommands pass straight through.
@@ -93,6 +101,31 @@ For each host bind mount, wslc-remote:
 The container sees an ordinary bind mount. Traffic goes over NFS on `127.0.0.1` through WSL
 localhost forwarding instead of virtiofs. Shares are reused across runs and torn down with their
 volume.
+
+The servers and mounts don't survive `wsl --shutdown` or a reboot, but containers and volumes
+do. So `start` and `restart` first look up the shares the containers use, restart their servers
+(on the same port when it's free) and mount them again. A container without shares starts right
+away. A share whose mount is gone under a *running* container is refused: stop the container,
+then start it.
+
+Commands that use the same share wait for each other (up to a minute); commands on different
+shares don't. Image pulls happen before that, and a starting container keeps its shares locked
+only until it runs. `wslc volume prune` waits for all of them.
+
+wslc-remote only ever stops a server it can tell is its own: the exact command line it started,
+listening on the share's port. A port taken by anything else is left alone, and the share moves.
+
+## Troubleshooting
+
+`wslc volume remove <volume>` always cleans a share up, even when its server can't be verified.
+To do it by hand instead, stop the share's `wslc-remote-unfsd` (its command line ends in
+`<volume>.exports`) and delete its files:
+
+```sh
+rm -f ~/.local/state/wslc-remote/shares/<volume>.* ~/.local/state/wslc-remote/<volume>.*
+```
+
+Each server's log is `~/.local/state/wslc-remote/<volume>.log`.
 
 ## Configuration
 
