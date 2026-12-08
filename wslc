@@ -20,17 +20,21 @@
 #                 command. After WSL or the runtime VM restarts, a share's server
 #                 and mount are gone, and the container would start on the
 #                 runtime VM's empty volume directory instead of the host's.
+#   exec          Same, before running the command in a running container:
+#                 `wsl --shutdown` stops this distro and the servers with it,
+#                 but not the runtime VM, so the container keeps running on a
+#                 mount whose server is gone, and the command would hang on it.
 #   volume        `remove`/`prune` also tear down (and reconcile) the matching
 #                 wslc-remote NFS share; every other volume subcommand passes
 #                 straight through to `wslc volume`.
-#   anything else Forwarded unchanged to `wslc` (inspect, images, logs, exec,
+#   anything else Forwarded unchanged to `wslc` (inspect, images, logs,
 #                 list, system, build, pull, ...). Plus wslc-remote-only verbs,
 #                 `_`-prefixed so they can never collide with a wslc
 #                 subcommand: `_check` (verify dependencies), `_help`, and
 #                 `_serve`/`_unserve`/`_served` (serve a folder over NFS without
 #                 mounting it, for tools that mount it in their own session).
 #
-# `wslc container run|create|start|restart` are handled the same way, and a
+# `wslc container run|create|start|restart|exec` are handled the same way, and a
 # `--session NAME` given before the command applies to all of it.
 #
 # Why: wslc runs containers in a *separate* VM, so a `-v` host bind crosses that
@@ -1061,6 +1065,64 @@ containers_running() {
   [[ -n "$out" && "$out" != *false* ]]
 }
 
+# ---------------------------------------------------------------------------
+# exec_opt_takes_value <option> : the `exec` options that take a value (wslc 3.0's
+# `wslc exec --help`); the others (-d -i -t) are flags.
+exec_opt_takes_value() {
+  case "$1" in -[euw]|--env|--env-file|--user|--workdir) return 0 ;; esac
+  return 1
+}
+
+# handle_exec <args...> : bring back the NFS shares the container uses, then run
+# the real `exec`. `wsl --shutdown` stops this distro, and the shares' servers
+# with it, but not the runtime VM: the container keeps running on a mount whose
+# server is gone, and the command would hang on it (a `hard` mount waits for the
+# server). Bringing the server back on its port lets the mount, and anything
+# already waiting on it, carry on. A container without shares is exec'd straight
+# away. The locks are let go before the real command, which may run for hours.
+# -e NAME and --env-file get their docker meaning, as in run_wslc.
+handle_exec() {
+  local a i key ctr=""
+  local -a out=()
+  while [[ $# -gt 0 ]]; do
+    a="$1"
+    # Combined short flags (-it, -itu USER), or a short option's attached value.
+    if [[ "$a" =~ ^-[dit]+[diteuw]$ ]]; then
+      for (( i=1; i<${#a}-1; i++ )); do out+=("-${a:i:1}"); done
+      a="-${a: -1}"
+    elif [[ "$a" =~ ^-[euw][^=] ]]; then
+      set -- "${a:0:2}" "${a:2}" "${@:2}"; a="$1"
+    fi
+    case "$a" in
+      -e|--env)           shift; [[ $# -gt 0 ]] || die "$a requires an argument"
+                          env_opt "$1"; out+=(${ENV_OPT[@]+"${ENV_OPT[@]}"}) ;;
+      -e=*|--env=*)       env_opt "${a#*=}"; out+=(${ENV_OPT[@]+"${ENV_OPT[@]}"}) ;;
+      --env-file)         shift; [[ $# -gt 0 ]] || die "$a requires an argument"
+                          win_path "$1"; out+=("$a" "$WIN_PATH") ;;
+      --env-file=*)       win_path "${a#*=}"; out+=(--env-file "$WIN_PATH") ;;
+      --)                 shift; break ;;
+      -*=*)               out+=("$a") ;;
+      -*)                 out+=("$a")
+                          if exec_opt_takes_value "$a"; then
+                            shift; [[ $# -gt 0 ]] || die "$a requires an argument"; out+=("$1")
+                          fi ;;
+      *)                  break ;;   # the container
+    esac
+    shift
+  done
+  ctr="${1:-}"
+  if [[ -n "$ctr" ]]; then
+    ensure_state
+    container_shares "$ctr" || exit 1
+    if [[ ${#CTR_SHARES[@]} -gt 0 ]]; then
+      lock_lifecycle shared "${CTR_SHARES[@]}"
+      for key in "${CTR_SHARES[@]}"; do restore_share "$key"; done
+      unlock_lifecycle
+    fi
+  fi
+  exec "$WSLC" ${WSLC_GLOBAL[@]+"${WSLC_GLOBAL[@]}"} exec ${out[@]+"${out[@]}"} "$@"
+}
+
 # handle_volume <volume subcommand> <args...> : a drop-in for `wslc volume` that
 # is aware of wslc-remote's NFS-backed shares. `remove`/`rm` of a tracked share
 # tears the whole share down (server + mount + state), and `prune` reconciles any
@@ -1230,12 +1292,14 @@ Commands are handled as follows:
                      missing -v source directory is created.
   start, restart     Bring back the NFS shares the containers use (gone after
                      WSL or the runtime VM restarted), then run the real command.
+  exec               Same, so a command run in a container that kept running
+                     through 'wsl --shutdown' doesn't hang on its shares.
   volume             Drop-in for 'wslc volume': 'remove'/'prune' also tear down
                      the matching wslc-remote NFS share; all else passes through.
-  <anything else>    Forwarded unchanged to 'wslc' (inspect, images, logs, exec,
+  <anything else>    Forwarded unchanged to 'wslc' (inspect, images, logs,
                      ps/list, system, build, pull, help, --help, ...).
 
-'wslc container run|create|start|restart' are handled the same way, and
+'wslc container run|create|start|restart|exec' are handled the same way, and
 'wslc --session NAME ...' does all of it in that session.
 
 wslc-remote-only commands. They all start with '_' so they can never collide
@@ -1282,11 +1346,12 @@ while [[ $# -gt 0 ]]; do
 done
 cmd="${1:-}"; shift || true
 if [[ "$cmd" == container ]]; then
-  case "${1:-}" in run|create|start|restart) cmd="$1"; shift ;; esac
+  case "${1:-}" in run|create|start|restart|exec) cmd="$1"; shift ;; esac
 fi
 case "$cmd" in
   run|create)         run_wslc "$cmd" "$@" ;;
   start|restart)      handle_start "$cmd" "$@" ;;
+  exec)               handle_exec "$@" ;;
   volume)             handle_volume "$@" ;;
   _check)             check_deps "$@" ;;
   _serve)             serve_cmd "$@" ;;
